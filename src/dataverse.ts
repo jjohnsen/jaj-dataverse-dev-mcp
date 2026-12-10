@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { getAccessToken } from "./auth.js";
 import { getEnvironment, type DataverseEnvironment } from "./environments.js";
 
@@ -78,9 +79,29 @@ function responseHeaders(headers: Headers): Record<string, string> {
   return result;
 }
 
-async function parseResponse(response: Response): Promise<unknown> {
+export async function parseResponse(response: Response): Promise<unknown> {
   if (response.status === 204) {
     return null;
+  }
+
+  const mediaType = (response.headers.get("content-type") ?? "")
+    .split(";", 1)[0]
+    .trim()
+    .toLowerCase();
+  const isJson = mediaType === "application/json" || mediaType.endsWith("+json");
+  const isText =
+    !mediaType ||
+    isJson ||
+    mediaType.startsWith("text/") ||
+    mediaType === "application/xml" ||
+    mediaType.endsWith("+xml") ||
+    mediaType === "multipart/mixed";
+
+  if (response.ok && !isText) {
+    const bytes = Buffer.from(await response.arrayBuffer());
+    return bytes.length
+      ? { encoding: "base64", data: bytes.toString("base64") }
+      : null;
   }
 
   const text = await response.text();
@@ -89,12 +110,7 @@ async function parseResponse(response: Response): Promise<unknown> {
     return null;
   }
 
-  const contentType = response.headers.get("content-type") ?? "";
-
-  if (
-    contentType.includes("application/json") ||
-    contentType.includes("+json")
-  ) {
+  if (isJson) {
     try {
       return JSON.parse(text);
     } catch {

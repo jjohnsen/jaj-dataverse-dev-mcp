@@ -19,7 +19,7 @@
     "start": "tsx src/cli.ts",
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "test": "npm run typecheck",
+    "test": "npm run typecheck && tsx --test test/dataverse.test.ts",
     "inspect": "mcp-inspector --server-url http://127.0.0.1:3000/mcp --transport http",
     "inspect:tools": "mcp-inspector --cli http://127.0.0.1:3000/mcp --transport http --method tools/list",
     "inspect:stdio": "mcp-inspector npx tsx src/stdio.ts",
