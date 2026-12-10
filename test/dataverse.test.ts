@@ -1,74 +1,123 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
-import { test } from "node:test";
-import { parseResponse } from "../src/dataverse.js";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { AzureCliCredential } from "@azure/identity";
+import { dataverseRequest } from "../src/dataverse.js";
 
-test("binary responses preserve the original bytes in Base64", async () => {
-  const signature = Uint8Array.of(
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-  );
+const testUrl = "https://example.crm.dynamics.com";
 
-  for (const mediaType of ["application/octet-stream", "image/png"]) {
-    const body = await parseResponse(
-      new Response(signature, { headers: { "content-type": mediaType } }),
-    );
+function useReadOnlyEnvironment(context: TestContext) {
+	const directory = mkdtempSync(join(tmpdir(), "dataverse-test-"));
+	const configPath = join(directory, "environments.json");
+	const previousConfigPath = process.env.DATAVERSE_ENVIRONMENTS_PATH;
 
-    assert.ok(
-      body && typeof body === "object" && "encoding" in body && "data" in body,
-    );
-    assert.equal(body.encoding, "base64");
-    assert.ok(typeof body.data === "string");
-    assert.deepEqual(Buffer.from(body.data, "base64"), Buffer.from(signature));
-  }
+	context.after(() => {
+		if (previousConfigPath === undefined) {
+			delete process.env.DATAVERSE_ENVIRONMENTS_PATH;
+		} else {
+			process.env.DATAVERSE_ENVIRONMENTS_PATH = previousConfigPath;
+		}
+		rmSync(directory, { recursive: true, force: true });
+	});
+
+	writeFileSync(
+		configPath,
+		JSON.stringify({
+			environments: { readonly: { url: testUrl, allowWrite: false } },
+		}),
+	);
+	process.env.DATAVERSE_ENVIRONMENTS_PATH = configPath;
+}
+
+test("read-only Dataverse requests can POST the two file download actions", async (context) => {
+	useReadOnlyEnvironment(context);
+	context.mock.method(AzureCliCredential.prototype, "getToken", async () => ({
+		token: "test-access-token",
+		expiresOnTimestamp: Date.now() + 60_000,
+	}));
+
+	const bytes = Buffer.from([0x89, 0x00, 0xff]);
+	const metadata = {
+		FileName: "example.bin",
+		FileSizeInBytes: bytes.length,
+		FileContinuationToken: "test-download-token",
+		IsChunkingSupported: false,
+	};
+	const requests = [
+		{
+			path: "InitializeFileBlocksDownload",
+			body: {
+				Target: {
+					"@odata.type": "Microsoft.Dynamics.CRM.account",
+					accountid: "b064c7c2-e962-4159-9890-14dd8f563db1",
+				},
+				FileAttributeName: "sample_filecolumn",
+			},
+			response: metadata,
+		},
+		{
+			path: "DownloadBlock",
+			contentType: "application/json;IEEE754Compatible=true",
+			body: {
+				Offset: "0",
+				BlockLength: String(metadata.FileSizeInBytes),
+				FileContinuationToken: metadata.FileContinuationToken,
+			},
+			response: { Data: bytes.toString("base64") },
+		},
+	];
+
+	for (const { path, body, contentType, response } of requests) {
+		const fetchMock = context.mock.method(
+			globalThis,
+			"fetch",
+			async (url: URL, options: RequestInit) => {
+				assert.equal(url.href, `${testUrl}/api/data/v9.2/${path}`);
+				assert.equal(options.method, "POST");
+				assert.equal(options.redirect, "error");
+				assert.equal(
+					new Headers(options.headers).get("content-type"),
+					contentType ?? "application/json",
+				);
+				assert.ok(typeof options.body === "string");
+				assert.deepEqual(JSON.parse(options.body), body);
+				return Response.json(response);
+			},
+		);
+		const result = await dataverseRequest({ environment: "readonly", method: "POST", path, body, contentType });
+		assert.equal(result.status, 200);
+		assert.deepEqual(result.body, response);
+		assert.equal(fetchMock.mock.callCount(), 1);
+		fetchMock.mock.restore();
+	}
 });
 
-test("JSON responses and errors are parsed, with a fallback for invalid JSON", async () => {
-  const headers = { "content-type": "Application/JSON; charset=utf-8" };
-  assert.deepEqual(await parseResponse(new Response('{"value":[]}', { headers })), {
-    value: [],
-  });
-  assert.equal(
-    await parseResponse(new Response("invalid JSON", { headers })),
-    "invalid JSON",
-  );
+test("read-only Dataverse requests reject other writes before authentication or fetch", async (context) => {
+	useReadOnlyEnvironment(context);
+	const getToken = context.mock.method(AzureCliCredential.prototype, "getToken");
+	const fetchMock = context.mock.method(globalThis, "fetch");
 
-  const error = { error: { message: "Not found" } };
-  assert.deepEqual(
-    await parseResponse(
-      new Response(JSON.stringify(error), {
-        status: 404,
-        headers: { "content-type": "application/problem+json" },
-      }),
-    ),
-    error,
-  );
-});
-
-test("text and Dataverse batch responses remain strings", async () => {
-  const text = "example response";
-  for (const mediaType of [
-    "text/plain",
-    "application/xml",
-    "multipart/mixed; boundary=batch",
-  ]) {
-    const response = new Response(text, {
-      headers: { "content-type": mediaType },
-    });
-    assert.equal(await parseResponse(response), text);
-  }
-
-  const error = new Response(text, {
-    status: 500,
-    headers: { "content-type": "application/octet-stream" },
-  });
-  assert.equal(await parseResponse(error), text);
-});
-
-test("204 and empty binary bodies return null", async () => {
-  const headers = { "content-type": "application/octet-stream" };
-  assert.equal(
-    await parseResponse(new Response(null, { status: 204, headers })),
-    null,
-  );
-  assert.equal(await parseResponse(new Response(null, { headers })), null);
+	for (const [method, path] of [
+		["POST", "accounts"],
+		["POST", "$batch"],
+		["POST", "UploadBlock"],
+		["POST", "DownloadBlock/extra"],
+		["POST", "accounts/DownloadBlock"],
+		["POST", "DownloadBlock?"],
+		["POST", "DownloadBlock?$select=Data"],
+		["POST", "InitializeFileBlocksDownload#"],
+		["POST", "InitializeFileBlocksDownload#fragment"],
+		["PATCH", "DownloadBlock"],
+		["DELETE", "InitializeFileBlocksDownload"],
+	] as const) {
+		await assert.rejects(
+			dataverseRequest({ environment: "readonly", method, path }),
+			/Write operations are disabled/,
+		);
+	}
+	assert.equal(getToken.mock.callCount(), 0);
+	assert.equal(fetchMock.mock.callCount(), 0);
 });

@@ -9,6 +9,7 @@ export interface DataverseRequest {
   method: DataverseMethod;
   path: string;
   body?: unknown;
+  contentType?: string;
 
   /**
    * Examples:
@@ -30,11 +31,18 @@ export interface DataverseResponse {
   body: unknown;
 }
 
-function isWrite(method: DataverseMethod): boolean {
-  return method !== "GET";
+function isWrite(method: DataverseMethod, route: string | undefined): boolean {
+  switch (method) {
+    case "GET":
+      return false;
+    case "POST":
+      return route !== "InitializeFileBlocksDownload" && route !== "DownloadBlock";
+    default:
+      return true;
+  }
 }
 
-function buildUrl(environment: DataverseEnvironment, path: string): URL {
+function buildUrl(environment: DataverseEnvironment, path: string) {
   const baseUrl = environment.url.replace(/\/$/, "");
   const apiBase = new URL(`${baseUrl}/api/data/v9.2/`);
   const normalizedPath = path.replace(/^\/+/, "");
@@ -53,7 +61,13 @@ function buildUrl(environment: DataverseEnvironment, path: string): URL {
     throw new Error("Request path must remain inside /api/data/v9.2/");
   }
 
-  return requestUrl;
+  const baseHref = apiBase.href;
+  const requestHref = requestUrl.href;
+  const route = requestHref.startsWith(baseHref)
+    ? requestHref.slice(baseHref.length)
+    : undefined;
+
+  return { url: requestUrl, route };
 }
 
 function responseHeaders(headers: Headers): Record<string, string> {
@@ -125,14 +139,15 @@ export async function dataverseRequest(
   request: DataverseRequest,
 ): Promise<DataverseResponse> {
   const environment = getEnvironment(request.environment);
+  const { url, route } = buildUrl(environment, request.path);
+  const readOnly = !environment.allowWrite;
 
-  if (isWrite(request.method) && !environment.allowWrite) {
+  if (readOnly && isWrite(request.method, route)) {
     throw new Error(
       `Write operations are disabled for environment '${request.environment}'`,
     );
   }
 
-  const url = buildUrl(environment, request.path);
   const token = await getAccessToken(environment);
 
   const headers = new Headers({
@@ -157,12 +172,17 @@ export async function dataverseRequest(
   let body: string | undefined;
 
   if (request.body !== undefined) {
-    headers.set("Content-Type", "application/json");
+    headers.set("Content-Type", request.contentType ?? "application/json");
 
     body = JSON.stringify(request.body);
   }
 
-  const response = await fetch(url, { method: request.method, headers, body });
+  const response = await fetch(url, {
+    method: request.method,
+    headers,
+    body,
+    redirect: readOnly && request.method === "POST" ? "error" : undefined,
+  });
 
   const parsedBody = await parseResponse(response);
 

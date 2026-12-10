@@ -93,6 +93,7 @@ export function createServer(): McpServer {
         "Execute a Dataverse Web API request.",
         "The path is relative to /api/data/v9.2/.",
         "Supports OData queries, CRUD, functions and actions.",
+        "Read-only environments allow GET and POST to InitializeFileBlocksDownload or DownloadBlock without a query string or fragment.",
         "Use $select and $top where appropriate to avoid unnecessarily large responses.",
         "Do not pass a complete URL.",
       ].join(" "),
@@ -116,6 +117,21 @@ export function createServer(): McpServer {
           .record(z.string(), z.json())
           .optional()
           .describe("Optional JSON body for POST or PATCH requests."),
+
+        contentType: z
+          .enum([
+            "application/json",
+            "application/json;IEEE754Compatible=true",
+            "application/json;IEEE754Compatible=false",
+          ])
+          .optional()
+          .describe(
+            [
+              "Optional Content-Type for the request body. Defaults to application/json.",
+              "With IEEE754Compatible=true, send Edm.Int64 values as strings.",
+              'For DownloadBlock, use application/json;IEEE754Compatible=true and send body.Offset and body.BlockLength as JSON strings, for example "0" and "32".',
+            ].join(" "),
+          ),
 
         // TODO:
         // https://learn.microsoft.com/en-us/power-apps/developer/data-platform/webapi/compose-http-requests-handle-errors#request-annotations
